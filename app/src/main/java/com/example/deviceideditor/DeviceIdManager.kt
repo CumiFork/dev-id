@@ -3,17 +3,14 @@ package com.example.deviceideditor
 import android.content.Context
 import com.topjohnwu.superuser.Shell
 import org.json.JSONObject
-import org.w3c.dom.Element
 import java.io.File
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import javax.xml.parsers.DocumentBuilderFactory
-import javax.xml.transform.OutputKeys
-import javax.xml.transform.TransformerFactory
-import javax.xml.transform.dom.DOMSource
-import javax.xml.transform.stream.StreamResult
 
 data class AppTarget(val label: String, val packageName: String) {
     override fun toString(): String = label
@@ -51,6 +48,10 @@ class DeviceIdManager(private val context: Context) {
             "__GPSAdId__"
         )
 
+        private val STRING_TAG_REGEX = Regex(
+            """<string\s+name="([^"]+)"\s*>([\s\S]*?)</string>"""
+        )
+
         init {
             Shell.enableVerboseLogging = false
             Shell.setDefaultBuilder(
@@ -60,28 +61,36 @@ class DeviceIdManager(private val context: Context) {
         }
     }
 
+    private fun randomHex(length: Int): String {
+        val chars = "0123456789abcdef"
+        val rnd = SecureRandom()
+        return buildString(length) {
+            repeat(length) { append(chars[rnd.nextInt(chars.length)]) }
+        }
+    }
+
+    private fun safeUrlDecode(input: String): String {
+        return try {
+            URLDecoder.decode(input.replace("+", "%2B"), "UTF-8")
+        } catch (_: Exception) {
+            input
+        }
+    }
+
+    private fun unityUrlEncode(input: String): String {
+        return URLEncoder.encode(input, "UTF-8").replace("+", "%20")
+    }
+
     private fun resolveDataDir(targetPkg: String): String? {
         val cmd = """
             for d in \
-              "/proc/1/root/data/user/0/$targetPkg" \
               "/proc/1/root/data/data/$targetPkg" \
+              "/proc/1/root/data/user/0/$targetPkg" \
               "/data/user/0/$targetPkg" \
               "/data/data/$targetPkg" \
               /proc/1/root/data/user/*/"$targetPkg" \
               /data/user/*/"$targetPkg"; do
               if [ -d "${'$'}d/shared_prefs" ]; then
-                echo "${'$'}d"
-                exit 0
-              fi
-            done
-            for d in \
-              "/proc/1/root/data/user/0/$targetPkg" \
-              "/proc/1/root/data/data/$targetPkg" \
-              "/data/user/0/$targetPkg" \
-              "/data/data/$targetPkg" \
-              /proc/1/root/data/user/*/"$targetPkg" \
-              /data/user/*/"$targetPkg"; do
-              if [ -d "${'$'}d" ]; then
                 echo "${'$'}d"
                 exit 0
               fi
@@ -94,9 +103,7 @@ class DeviceIdManager(private val context: Context) {
     private fun resolveOwnerUidGid(dataDir: String, targetPkg: String): String? {
         val statOut = Shell.cmd("stat -L -c '%u:%g' \"$dataDir\" 2>/dev/null").exec()
             .out.firstOrNull()?.trim().orEmpty()
-        if (statOut.matches(Regex("^\\d+:\\d+$"))) {
-            return statOut
-        }
+        if (statOut.matches(Regex("^\\d+:\\d+$"))) return statOut
 
         val lsOut = Shell.cmd("ls -ldn \"$dataDir\" 2>/dev/null").exec()
             .out.firstOrNull()?.trim().orEmpty()
@@ -108,9 +115,7 @@ class DeviceIdManager(private val context: Context) {
         val dumpOut = Shell.cmd("dumpsys package $targetPkg 2>/dev/null | grep -m1 'userId='").exec()
             .out.firstOrNull()?.trim().orEmpty()
         val uidMatch = Regex("userId=(\\d+)").find(dumpOut)?.groupValues?.getOrNull(1)
-        if (!uidMatch.isNullOrEmpty()) {
-            return "$uidMatch:$uidMatch"
-        }
+        if (!uidMatch.isNullOrEmpty()) return "$uidMatch:$uidMatch"
 
         return null
     }
@@ -122,20 +127,20 @@ class DeviceIdManager(private val context: Context) {
 
     fun readCurrentDeviceIds(targetPkg: String): CurrentIdInfo {
         if (!Shell.getShell().isRoot) {
-            return CurrentIdInfo(false, null, emptyMap(), "Akses root tidak tersedia.")
+            return CurrentIdInfo(false, null, emptyMap(), "Akses root tidak tersedia. Aktifkan di KernelSU Manager.")
         }
 
         val dataDir = resolveDataDir(targetPkg)
             ?: return CurrentIdInfo(
                 false, null, emptyMap(),
                 if (!isPackageInstalled(targetPkg)) "Aplikasi $targetPkg belum terinstal."
-                else "Direktori $targetPkg tidak dapat diakses oleh root shell."
+                else "Direktori $targetPkg tidak dapat diakses."
             )
 
         val prefsDir = "$dataDir/shared_prefs"
         val listFiles = Shell.cmd("ls \"$prefsDir\"/*.xml 2>/dev/null").exec().out
         if (listFiles.isEmpty()) {
-            return CurrentIdInfo(false, null, emptyMap(), "Folder shared_prefs $targetPkg belum ada/kosong. Buka game minimal 1x dulu.")
+            return CurrentIdInfo(false, null, emptyMap(), "Folder shared_prefs $targetPkg kosong.")
         }
 
         val tempWorkDir = File(context.cacheDir, "prefs_read").apply {
@@ -148,28 +153,23 @@ class DeviceIdManager(private val context: Context) {
 
         for (remoteFilePath in listFiles) {
             val localTemp = File(tempWorkDir, File(remoteFilePath).name)
-            Shell.cmd("cp \"$remoteFilePath\" \"${localTemp.absolutePath}\"", "chmod 644 \"${localTemp.absolutePath}\"").exec()
-            if (!localTemp.exists()) continue
+            Shell.cmd("cat \"$remoteFilePath\" > \"${localTemp.absolutePath}\"").exec()
+            if (!localTemp.exists() || localTemp.length() == 0L) continue
 
-            try {
-                val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(localTemp)
-                val stringNodes = doc.getElementsByTagName("string")
-                for (i in 0 until stringNodes.length) {
-                    val node = stringNodes.item(i) as? Element ?: continue
-                    val keyName = node.getAttribute("name")
-                    val text = node.textContent.trim()
-                    if (keyName in TARGET_KEYS && text.isNotEmpty()) {
-                        foundValues[keyName] = text
-                    } else if (text.startsWith("{")) {
-                        val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+            val content = runCatching { localTemp.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            STRING_TAG_REGEX.findAll(content).forEach { match ->
+                val decodedKey = safeUrlDecode(match.groupValues[1])
+                val decodedText = safeUrlDecode(match.groupValues[2].trim())
+                if (decodedKey in TARGET_KEYS && decodedText.isNotEmpty()) {
+                    foundValues[decodedKey] = decodedText
+                } else if (decodedText.startsWith("{")) {
+                    val json = runCatching { JSONObject(decodedText) }.getOrNull()
+                    if (json != null) {
                         for (key in TARGET_KEYS) {
-                            if (json.has(key)) {
-                                foundValues[key] = json.optString(key)
-                            }
+                            if (json.has(key)) foundValues[key] = json.optString(key)
                         }
                     }
                 }
-            } catch (_: Exception) {
             }
         }
 
@@ -189,40 +189,52 @@ class DeviceIdManager(private val context: Context) {
 
     fun applyNewDeviceId(targetPkg: String, customId: String? = null): ChangeResult {
         if (!Shell.getShell().isRoot) {
-            return ChangeResult(false, "", "", "", emptyList(), false, "Akses root ditolak / tidak tersedia.")
+            return ChangeResult(false, "", "", "", emptyList(), false, "Akses root ditolak / belum diizinkan di KernelSU Manager.")
         }
 
-        val newId = customId?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
+        val cleanCustom = customId?.trim()?.takeIf { it.isNotEmpty() }
+        val adUuid = if (cleanCustom != null && cleanCustom.length <= 40) cleanCustom else UUID.randomUUID().toString()
+        val deviceId84 = cleanCustom ?: (randomHex(32) + randomHex(16) + adUuid)
+
+        val expectedMap = mapOf(
+            "__CachedRealAdvertisingID__" to adUuid,
+            "__GPSAdId__" to adUuid,
+            "__Java_JsonDeviceID__" to deviceId84,
+            "JsonDeviceID" to deviceId84
+        )
+
         val dataDir = resolveDataDir(targetPkg)
             ?: return ChangeResult(
-                false, newId, "", "", emptyList(), false,
+                false, deviceId84, "", "", emptyList(), false,
                 if (!isPackageInstalled(targetPkg)) "Aplikasi $targetPkg belum terinstal."
-                else "Direktori $targetPkg tidak ditemukan (coba buka game 1x terlebih dahulu)."
+                else "Direktori $targetPkg tidak ditemukan."
             )
 
         val prefsDir = "$dataDir/shared_prefs"
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val backupDir = "/storage/emulated/0/MLBackups/$targetPkg/$timestamp"
 
-        Shell.cmd("am force-stop $targetPkg").exec()
-
-        val hasPrefs = Shell.cmd("[ -d \"$prefsDir\" ] && echo ok").exec().out.firstOrNull() == "ok"
-        if (!hasPrefs) {
-            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Folder shared_prefs belum ada. Buka game 1x terlebih dahulu.")
-        }
+        Shell.cmd("am force-stop $targetPkg", "pkill -f $targetPkg 2>/dev/null || true").exec()
 
         val ownerUidGid = resolveOwnerUidGid(dataDir, targetPkg)
-            ?: return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Gagal membaca UID:GID untuk $dataDir.")
+            ?: return ChangeResult(false, deviceId84, dataDir, backupDir, emptyList(), false, "Gagal membaca UID:GID untuk $dataDir.")
 
+        // Pakai cp -rf (bukan -af) agar tidak gagal saat menyalin ke /storage/emulated/0 (FUSE)
         val backupCmd = Shell.cmd(
             "mkdir -p \"$backupDir\"",
-            "cp -af \"$prefsDir\" \"$backupDir/\""
+            "cp -rf \"$prefsDir\" \"$backupDir/\""
         ).exec()
-        if (!backupCmd.isSuccess) {
-            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Gagal membuat backup ke $backupDir")
+        val backupOk = Shell.cmd("[ -d \"$backupDir/shared_prefs\" ] && echo ok").exec().out.firstOrNull() == "ok"
+        if (!backupOk) {
+            val err = backupCmd.err.joinToString("\n")
+            return ChangeResult(false, deviceId84, dataDir, backupDir, emptyList(), false, "Gagal backup ke $backupDir\n$err")
         }
 
         val listFiles = Shell.cmd("ls \"$prefsDir\"/*.xml 2>/dev/null").exec().out
+        if (listFiles.isEmpty()) {
+            return ChangeResult(false, deviceId84, dataDir, backupDir, emptyList(), false, "Tidak ada file XML di $prefsDir")
+        }
+
         val tempWorkDir = File(context.cacheDir, "prefs_work").apply {
             if (exists()) deleteRecursively()
             mkdirs()
@@ -230,29 +242,30 @@ class DeviceIdManager(private val context: Context) {
 
         val updatedKeys = mutableSetOf<String>()
         val modifiedFiles = mutableListOf<String>()
+        val writeErrors = mutableListOf<String>()
 
         for (remoteFilePath in listFiles) {
-            val fileName = File(remoteFilePath).name
-            val localTemp = File(tempWorkDir, fileName)
+            val localTemp = File(tempWorkDir, File(remoteFilePath).name)
+            Shell.cmd("cat \"$remoteFilePath\" > \"${localTemp.absolutePath}\"").exec()
+            if (!localTemp.exists() || localTemp.length() == 0L) continue
 
-            Shell.cmd("cp \"$remoteFilePath\" \"${localTemp.absolutePath}\"", "chmod 644 \"${localTemp.absolutePath}\"").exec()
-            if (!localTemp.exists()) continue
-
-            val changedInFile = patchXmlFile(localTemp, newId, updatedKeys)
+            val changedInFile = patchXmlTextFile(localTemp, expectedMap, updatedKeys)
             if (changedInFile) {
                 val pushRes = Shell.cmd(
-                    "cp \"${localTemp.absolutePath}\" \"$remoteFilePath\"",
+                    "cat \"${localTemp.absolutePath}\" > \"$remoteFilePath\"",
                     "chown $ownerUidGid \"$remoteFilePath\"",
                     "chmod 660 \"$remoteFilePath\"",
-                    "restorecon \"$remoteFilePath\" 2>/dev/null || true"
+                    "restorecon \"${remoteFilePath.removePrefix("/proc/1/root")}\" 2>/dev/null || true"
                 ).exec()
                 if (pushRes.isSuccess) {
                     modifiedFiles.add(remoteFilePath)
+                } else {
+                    writeErrors.add("${File(remoteFilePath).name}: ${pushRes.err.joinToString(" ")}")
                 }
             }
         }
 
-        val verifiedKeys = verifyOnDisk(modifiedFiles, newId, tempWorkDir)
+        val verifiedKeys = verifyOnDisk(modifiedFiles, expectedMap, tempWorkDir)
         tempWorkDir.deleteRecursively()
 
         val keyLogs = TARGET_KEYS.map { key ->
@@ -266,97 +279,110 @@ class DeviceIdManager(private val context: Context) {
         val allFoundVerified = updatedKeys.isNotEmpty() && verifiedKeys.containsAll(updatedKeys)
 
         return ChangeResult(
-            success = updatedKeys.isNotEmpty(),
-            newId = newId,
+            success = modifiedFiles.isNotEmpty() && updatedKeys.isNotEmpty(),
+            newId = deviceId84,
             targetDir = dataDir,
             backupDir = backupDir,
             keyLogs = keyLogs,
             verified = allFoundVerified,
-            errorMessage = if (updatedKeys.isEmpty()) "Tidak ada target key yang ditemukan di shared_prefs." else null
+            errorMessage = when {
+                writeErrors.isNotEmpty() -> "Gagal menulis file:\n${writeErrors.joinToString("\n")}"
+                updatedKeys.isEmpty() -> "Tidak ada target key yang ditemukan di shared_prefs."
+                else -> null
+            }
         )
     }
 
-    private fun patchXmlFile(xmlFile: File, newId: String, updatedKeys: MutableSet<String>): Boolean {
-        return try {
-            val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xmlFile)
-            doc.documentElement.normalize()
+    private fun patchXmlTextFile(
+        xmlFile: File,
+        expectedMap: Map<String, String>,
+        updatedKeys: MutableSet<String>
+    ): Boolean {
+        val original = runCatching { xmlFile.readText(Charsets.UTF_8) }.getOrNull() ?: return false
+        var isModified = false
 
-            var isModified = false
-            val stringNodes = doc.getElementsByTagName("string")
+        val patched = STRING_TAG_REGEX.replace(original) { match ->
+            val rawKeyAttr = match.groupValues[1]
+            val rawInner = match.groupValues[2]
+            val decodedKey = safeUrlDecode(rawKeyAttr)
+            val trimmedRaw = rawInner.trim()
+            val decodedText = safeUrlDecode(trimmedRaw)
 
-            for (i in 0 until stringNodes.length) {
-                val node = stringNodes.item(i) as? Element ?: continue
-                val keyName = node.getAttribute("name")
-
-                if (keyName in TARGET_KEYS) {
-                    node.textContent = newId
-                    updatedKeys.add(keyName)
+            val targetValue = expectedMap[decodedKey]
+            if (targetValue != null) {
+                val wasEncoded = trimmedRaw != decodedText
+                val encodedVal = if (wasEncoded) unityUrlEncode(targetValue) else targetValue
+                updatedKeys.add(decodedKey)
+                isModified = true
+                "<string name=\"$rawKeyAttr\">$encodedVal</string>"
+            } else if (decodedText.startsWith("{")) {
+                val wasEncoded = trimmedRaw != decodedText
+                val patchedJson = patchJsonText(decodedText, expectedMap, updatedKeys)
+                if (patchedJson != null) {
+                    val encodedJson = if (wasEncoded) unityUrlEncode(patchedJson) else patchedJson
                     isModified = true
-                } else if (node.textContent.trim().startsWith("{")) {
-                    isModified = patchEmbeddedJson(node, newId, updatedKeys) || isModified
+                    "<string name=\"$rawKeyAttr\">$encodedJson</string>"
+                } else {
+                    match.value
                 }
+            } else {
+                match.value
             }
-
-            if (isModified) {
-                val transformer = TransformerFactory.newInstance().newTransformer().apply {
-                    setOutputProperty(OutputKeys.INDENT, "yes")
-                    setOutputProperty(OutputKeys.ENCODING, "utf-8")
-                }
-                transformer.transform(DOMSource(doc), StreamResult(xmlFile))
-            }
-            isModified
-        } catch (e: Exception) {
-            false
         }
+
+        if (isModified) {
+            xmlFile.writeText(patched, Charsets.UTF_8)
+        }
+        return isModified
     }
 
-    private fun patchEmbeddedJson(node: Element, newId: String, updatedKeys: MutableSet<String>): Boolean {
+    private fun patchJsonText(
+        jsonText: String,
+        expectedMap: Map<String, String>,
+        updatedKeys: MutableSet<String>
+    ): String? {
         return try {
-            val json = JSONObject(node.textContent)
+            val json = JSONObject(jsonText)
             var changed = false
-            for (key in TARGET_KEYS) {
+            for ((key, value) in expectedMap) {
                 if (json.has(key)) {
-                    json.put(key, newId)
+                    json.put(key, value)
                     updatedKeys.add(key)
                     changed = true
                 }
             }
-            if (changed) {
-                node.textContent = json.toString()
-            }
-            changed
-        } catch (e: Exception) {
-            false
+            if (changed) json.toString() else null
+        } catch (_: Exception) {
+            null
         }
     }
 
     private fun verifyOnDisk(
         remoteFiles: List<String>,
-        expectedId: String,
+        expectedMap: Map<String, String>,
         tempDir: File
     ): Set<String> {
         val verified = mutableSetOf<String>()
         for (remotePath in remoteFiles) {
             val checkFile = File(tempDir, "verify_${File(remotePath).name}")
-            Shell.cmd("cp \"$remotePath\" \"${checkFile.absolutePath}\"", "chmod 644 \"${checkFile.absolutePath}\"").exec()
-            if (!checkFile.exists()) continue
+            Shell.cmd("cat \"$remotePath\" > \"${checkFile.absolutePath}\"").exec()
+            if (!checkFile.exists() || checkFile.length() == 0L) continue
 
-            try {
-                val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(checkFile)
-                val stringNodes = doc.getElementsByTagName("string")
-                for (i in 0 until stringNodes.length) {
-                    val node = stringNodes.item(i) as? Element ?: continue
-                    val keyName = node.getAttribute("name")
-                    if (keyName in TARGET_KEYS && node.textContent.trim() == expectedId) {
-                        verified.add(keyName)
-                    } else if (node.textContent.trim().startsWith("{")) {
-                        val json = runCatching { JSONObject(node.textContent) }.getOrNull() ?: continue
-                        for (key in TARGET_KEYS) {
-                            if (json.optString(key) == expectedId) verified.add(key)
+            val content = runCatching { checkFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            STRING_TAG_REGEX.findAll(content).forEach { match ->
+                val decodedKey = safeUrlDecode(match.groupValues[1])
+                val decodedText = safeUrlDecode(match.groupValues[2].trim())
+                val expected = expectedMap[decodedKey]
+                if (expected != null && decodedText == expected) {
+                    verified.add(decodedKey)
+                } else if (decodedText.startsWith("{")) {
+                    val json = runCatching { JSONObject(decodedText) }.getOrNull()
+                    if (json != null) {
+                        for ((k, v) in expectedMap) {
+                            if (json.optString(k) == v) verified.add(k)
                         }
                     }
                 }
-            } catch (_: Exception) {
             }
         }
         return verified
@@ -369,14 +395,14 @@ class DeviceIdManager(private val context: Context) {
         if (latest.isEmpty()) return false
 
         val uid = resolveOwnerUidGid(dataDir, targetPkg) ?: return false
-        Shell.cmd("am force-stop $targetPkg").exec()
+        Shell.cmd("am force-stop $targetPkg", "pkill -f $targetPkg 2>/dev/null || true").exec()
 
         val res = Shell.cmd(
-            "cp -af \"$backupRoot/$latest/shared_prefs/.\" \"$dataDir/shared_prefs/\"",
+            "cp -rf \"$backupRoot/$latest/shared_prefs/.\" \"$dataDir/shared_prefs/\"",
             "chown -R $uid \"$dataDir/shared_prefs\"",
             "chmod 771 \"$dataDir/shared_prefs\"",
             "chmod 660 \"$dataDir/shared_prefs\"/*.xml",
-            "restorecon -R \"$dataDir/shared_prefs\" 2>/dev/null || true"
+            "restorecon -R \"${dataDir.removePrefix("/proc/1/root")}/shared_prefs\" 2>/dev/null || true"
         ).exec()
         return res.isSuccess
     }
