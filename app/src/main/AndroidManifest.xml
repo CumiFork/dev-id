@@ -8,6 +8,7 @@
 
     <queries>
         <package android:name="com.mobile.legends" />
+        <package android:name="com.vng.mlbbvn" />
     </queries>
 
     <application

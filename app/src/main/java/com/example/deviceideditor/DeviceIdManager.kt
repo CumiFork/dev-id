@@ -15,6 +15,17 @@ import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 
+data class AppTarget(val label: String, val packageName: String) {
+    override fun toString(): String = label
+}
+
+data class CurrentIdInfo(
+    val readable: Boolean,
+    val primaryId: String?,
+    val values: Map<String, String?>,
+    val errorMessage: String? = null
+)
+
 data class ChangeResult(
     val success: Boolean,
     val newId: String,
@@ -28,7 +39,11 @@ data class ChangeResult(
 class DeviceIdManager(private val context: Context) {
 
     companion object {
-        const val TARGET_PKG = "com.mobile.legends"
+        val SUPPORTED_TARGETS = listOf(
+            AppTarget("Global (com.mobile.legends)", "com.mobile.legends"),
+            AppTarget("VNG (com.vng.mlbbvn)", "com.vng.mlbbvn")
+        )
+
         val TARGET_KEYS = listOf(
             "__CachedRealAdvertisingID__",
             "__Java_JsonDeviceID__",
@@ -40,36 +55,96 @@ class DeviceIdManager(private val context: Context) {
             Shell.enableVerboseLogging = false
             Shell.setDefaultBuilder(
                 Shell.Builder.create()
-                    .setFlags(Shell.FLAG_MOUNT_MASTER)
                     .setTimeout(15)
             )
         }
     }
 
-    private fun resolveDataDir(): String {
-        val procPath = "/proc/1/root/data/data/$TARGET_PKG"
-        val directPath = "/data/data/$TARGET_PKG"
+    private fun resolveDataDir(targetPkg: String): String {
+        val procPath = "/data/user/0/$targetPkg"
+        val directPath = "/data/data/$targetPkg"
         val check = Shell.cmd("[ -d \"$procPath\" ] && echo ok").exec()
         return if (check.isSuccess && check.out.firstOrNull() == "ok") procPath else directPath
     }
 
-    fun applyNewDeviceId(customId: String? = null): ChangeResult {
+    fun readCurrentDeviceIds(targetPkg: String): CurrentIdInfo {
+        if (!Shell.getShell().isRoot) {
+            return CurrentIdInfo(false, null, emptyMap(), "Akses root tidak tersedia.")
+        }
+
+        val dataDir = resolveDataDir(targetPkg)
+        val prefsDir = "$dataDir/shared_prefs"
+        val listFiles = Shell.cmd("ls \"$prefsDir\"/*.xml 2>/dev/null").exec().out
+        if (listFiles.isEmpty()) {
+            return CurrentIdInfo(false, null, emptyMap(), "Folder shared_prefs $targetPkg tidak ditemukan atau kosong.")
+        }
+
+        val tempWorkDir = File(context.cacheDir, "prefs_read").apply {
+            if (exists()) deleteRecursively()
+            mkdirs()
+        }
+
+        val foundValues = linkedMapOf<String, String?>()
+        TARGET_KEYS.forEach { foundValues[it] = null }
+
+        for (remoteFilePath in listFiles) {
+            val localTemp = File(tempWorkDir, File(remoteFilePath).name)
+            Shell.cmd("cp \"$remoteFilePath\" \"${localTemp.absolutePath}\"", "chmod 644 \"${localTemp.absolutePath}\"").exec()
+            if (!localTemp.exists()) continue
+
+            try {
+                val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(localTemp)
+                val stringNodes = doc.getElementsByTagName("string")
+                for (i in 0 until stringNodes.length) {
+                    val node = stringNodes.item(i) as? Element ?: continue
+                    val keyName = node.getAttribute("name")
+                    val text = node.textContent.trim()
+                    if (keyName in TARGET_KEYS && text.isNotEmpty()) {
+                        foundValues[keyName] = text
+                    } else if (text.startsWith("{")) {
+                        val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                        for (key in TARGET_KEYS) {
+                            if (json.has(key)) {
+                                foundValues[key] = json.optString(key)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        tempWorkDir.deleteRecursively()
+
+        val primary = foundValues["JsonDeviceID"]
+            ?: foundValues["__Java_JsonDeviceID__"]
+            ?: foundValues.values.firstOrNull { !it.isNullOrBlank() }
+
+        return CurrentIdInfo(
+            readable = !primary.isNullOrBlank(),
+            primaryId = primary,
+            values = foundValues,
+            errorMessage = if (primary.isNullOrBlank()) "Target key belum ada di shared_prefs." else null
+        )
+    }
+
+    fun applyNewDeviceId(targetPkg: String, customId: String? = null): ChangeResult {
         if (!Shell.getShell().isRoot) {
             return ChangeResult(false, "", "", "", emptyList(), false, "Akses root ditolak / tidak tersedia.")
         }
 
-        val newId = customId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-        val dataDir = resolveDataDir()
+        val newId = customId?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
+        val dataDir = resolveDataDir(targetPkg)
         val prefsDir = "$dataDir/shared_prefs"
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val backupDir = "/storage/emulated/0/MLBackups/$TARGET_PKG/$timestamp"
+        val backupDir = "/storage/emulated/0/MLBackups/$targetPkg/$timestamp"
 
-        Shell.cmd("am force-stop $TARGET_PKG").exec()
+        Shell.cmd("am force-stop $targetPkg").exec()
 
         val uidRes = Shell.cmd("stat -c '%u:%g' \"$dataDir\"").exec()
         val ownerUidGid = uidRes.out.firstOrNull()?.trim().orEmpty()
         if (ownerUidGid.isEmpty() || !ownerUidGid.contains(":")) {
-            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Direktori $TARGET_PKG tidak ditemukan.")
+            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Direktori $targetPkg tidak ditemukan.")
         }
 
         val backupCmd = Shell.cmd(
@@ -220,14 +295,14 @@ class DeviceIdManager(private val context: Context) {
         return verified
     }
 
-    fun restoreLatestBackup(): Boolean {
-        val dataDir = resolveDataDir()
-        val backupRoot = "/storage/emulated/0/MLBackups/$TARGET_PKG"
+    fun restoreLatestBackup(targetPkg: String): Boolean {
+        val dataDir = resolveDataDir(targetPkg)
+        val backupRoot = "/storage/emulated/0/MLBackups/$targetPkg"
         val latest = Shell.cmd("ls -1t \"$backupRoot\" | head -n 1").exec().out.firstOrNull()?.trim() ?: return false
         if (latest.isEmpty()) return false
 
         val uid = Shell.cmd("stat -c '%u:%g' \"$dataDir\"").exec().out.firstOrNull()?.trim() ?: return false
-        Shell.cmd("am force-stop $TARGET_PKG").exec()
+        Shell.cmd("am force-stop $targetPkg").exec()
 
         val res = Shell.cmd(
             "cp -af \"$backupRoot/$latest/shared_prefs/.\" \"$dataDir/shared_prefs/\"",
