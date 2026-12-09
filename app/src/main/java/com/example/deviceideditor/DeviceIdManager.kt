@@ -60,11 +60,64 @@ class DeviceIdManager(private val context: Context) {
         }
     }
 
-    private fun resolveDataDir(targetPkg: String): String {
-        val procPath = "/data/user/0/$targetPkg"
-        val directPath = "/data/data/$targetPkg"
-        val check = Shell.cmd("[ -d \"$procPath\" ] && echo ok").exec()
-        return if (check.isSuccess && check.out.firstOrNull() == "ok") procPath else directPath
+    private fun resolveDataDir(targetPkg: String): String? {
+        val cmd = """
+            for d in \
+              "/proc/1/root/data/user/0/$targetPkg" \
+              "/proc/1/root/data/data/$targetPkg" \
+              "/data/user/0/$targetPkg" \
+              "/data/data/$targetPkg" \
+              /proc/1/root/data/user/*/"$targetPkg" \
+              /data/user/*/"$targetPkg"; do
+              if [ -d "${'$'}d/shared_prefs" ]; then
+                echo "${'$'}d"
+                exit 0
+              fi
+            done
+            for d in \
+              "/proc/1/root/data/user/0/$targetPkg" \
+              "/proc/1/root/data/data/$targetPkg" \
+              "/data/user/0/$targetPkg" \
+              "/data/data/$targetPkg" \
+              /proc/1/root/data/user/*/"$targetPkg" \
+              /data/user/*/"$targetPkg"; do
+              if [ -d "${'$'}d" ]; then
+                echo "${'$'}d"
+                exit 0
+              fi
+            done
+        """.trimIndent()
+        val res = Shell.cmd(cmd).exec()
+        return res.out.firstOrNull { it.isNotBlank() }?.trim()
+    }
+
+    private fun resolveOwnerUidGid(dataDir: String, targetPkg: String): String? {
+        val statOut = Shell.cmd("stat -L -c '%u:%g' \"$dataDir\" 2>/dev/null").exec()
+            .out.firstOrNull()?.trim().orEmpty()
+        if (statOut.matches(Regex("^\\d+:\\d+$"))) {
+            return statOut
+        }
+
+        val lsOut = Shell.cmd("ls -ldn \"$dataDir\" 2>/dev/null").exec()
+            .out.firstOrNull()?.trim().orEmpty()
+        val tokens = lsOut.split(Regex("\\s+"))
+        if (tokens.size >= 4 && tokens[2].all { it.isDigit() } && tokens[3].all { it.isDigit() }) {
+            return "${tokens[2]}:${tokens[3]}"
+        }
+
+        val dumpOut = Shell.cmd("dumpsys package $targetPkg 2>/dev/null | grep -m1 'userId='").exec()
+            .out.firstOrNull()?.trim().orEmpty()
+        val uidMatch = Regex("userId=(\\d+)").find(dumpOut)?.groupValues?.getOrNull(1)
+        if (!uidMatch.isNullOrEmpty()) {
+            return "$uidMatch:$uidMatch"
+        }
+
+        return null
+    }
+
+    private fun isPackageInstalled(targetPkg: String): Boolean {
+        val res = Shell.cmd("pm path \"$targetPkg\" 2>/dev/null").exec()
+        return res.out.any { it.startsWith("package:") }
     }
 
     fun readCurrentDeviceIds(targetPkg: String): CurrentIdInfo {
@@ -73,10 +126,16 @@ class DeviceIdManager(private val context: Context) {
         }
 
         val dataDir = resolveDataDir(targetPkg)
+            ?: return CurrentIdInfo(
+                false, null, emptyMap(),
+                if (!isPackageInstalled(targetPkg)) "Aplikasi $targetPkg belum terinstal."
+                else "Direktori $targetPkg tidak dapat diakses oleh root shell."
+            )
+
         val prefsDir = "$dataDir/shared_prefs"
         val listFiles = Shell.cmd("ls \"$prefsDir\"/*.xml 2>/dev/null").exec().out
         if (listFiles.isEmpty()) {
-            return CurrentIdInfo(false, null, emptyMap(), "Folder shared_prefs $targetPkg tidak ditemukan atau kosong.")
+            return CurrentIdInfo(false, null, emptyMap(), "Folder shared_prefs $targetPkg belum ada/kosong. Buka game minimal 1x dulu.")
         }
 
         val tempWorkDir = File(context.cacheDir, "prefs_read").apply {
@@ -135,17 +194,25 @@ class DeviceIdManager(private val context: Context) {
 
         val newId = customId?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
         val dataDir = resolveDataDir(targetPkg)
+            ?: return ChangeResult(
+                false, newId, "", "", emptyList(), false,
+                if (!isPackageInstalled(targetPkg)) "Aplikasi $targetPkg belum terinstal."
+                else "Direktori $targetPkg tidak ditemukan (coba buka game 1x terlebih dahulu)."
+            )
+
         val prefsDir = "$dataDir/shared_prefs"
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val backupDir = "/storage/emulated/0/MLBackups/$targetPkg/$timestamp"
 
         Shell.cmd("am force-stop $targetPkg").exec()
 
-        val uidRes = Shell.cmd("stat -c '%u:%g' \"$dataDir\"").exec()
-        val ownerUidGid = uidRes.out.firstOrNull()?.trim().orEmpty()
-        if (ownerUidGid.isEmpty() || !ownerUidGid.contains(":")) {
-            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Direktori $targetPkg tidak ditemukan.")
+        val hasPrefs = Shell.cmd("[ -d \"$prefsDir\" ] && echo ok").exec().out.firstOrNull() == "ok"
+        if (!hasPrefs) {
+            return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Folder shared_prefs belum ada. Buka game 1x terlebih dahulu.")
         }
+
+        val ownerUidGid = resolveOwnerUidGid(dataDir, targetPkg)
+            ?: return ChangeResult(false, newId, dataDir, backupDir, emptyList(), false, "Gagal membaca UID:GID untuk $dataDir.")
 
         val backupCmd = Shell.cmd(
             "mkdir -p \"$backupDir\"",
@@ -296,12 +363,12 @@ class DeviceIdManager(private val context: Context) {
     }
 
     fun restoreLatestBackup(targetPkg: String): Boolean {
-        val dataDir = resolveDataDir(targetPkg)
+        val dataDir = resolveDataDir(targetPkg) ?: return false
         val backupRoot = "/storage/emulated/0/MLBackups/$targetPkg"
         val latest = Shell.cmd("ls -1t \"$backupRoot\" | head -n 1").exec().out.firstOrNull()?.trim() ?: return false
         if (latest.isEmpty()) return false
 
-        val uid = Shell.cmd("stat -c '%u:%g' \"$dataDir\"").exec().out.firstOrNull()?.trim() ?: return false
+        val uid = resolveOwnerUidGid(dataDir, targetPkg) ?: return false
         Shell.cmd("am force-stop $targetPkg").exec()
 
         val res = Shell.cmd(
