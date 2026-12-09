@@ -1,66 +1,143 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#0D1117"
-    android:gravity="center"
-    android:orientation="vertical"
-    android:padding="24dp">
+    android:fillViewport="true">
 
-    <com.google.android.material.card.MaterialCardView
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        app:cardBackgroundColor="#161B22"
-        app:cardCornerRadius="16dp"
-        app:strokeColor="#30363D"
-        app:strokeWidth="1dp">
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="20dp">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:background="@drawable/bg_card_dark"
             android:orientation="vertical"
             android:padding="20dp">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="DEVICE ID CONFIG"
-                android:textColor="#F0F6FC"
-                android:textSize="18sp"
-                android:textStyle="bold" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-            <TextView
-                android:layout_width="wrap_content"
+                <ImageView
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:background="@drawable/bg_pill_outline"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_swap" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="DEV ID CHANGER"
+                        android:textColor="#F0F6FC"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Change game Device ID (root required)"
+                        android:textColor="#8B949E"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <Spinner
+                android:id="@+id/spinnerTarget"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="16dp"
+                android:background="@drawable/bg_pill_outline"
+                android:paddingHorizontal="16dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:layout_marginBottom="20dp"
-                android:text="Target: com.mobile.legends (Root XML Editor)"
-                android:textColor="#8B949E"
+                android:layout_marginTop="14dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvCurrentId"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="monospace"
+                    android:paddingVertical="6dp"
+                    android:text="Current: not readable (tap for details)"
+                    android:textColor="#9CA3AF"
+                    android:textSize="12sp" />
+
+                <ImageButton
+                    android:id="@+id/btnToggleVisibility"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill_outline"
+                    android:contentDescription="Show or hide ID"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_eye" />
+
+                <ImageButton
+                    android:id="@+id/btnCopyId"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill_outline"
+                    android:contentDescription="Copy ID"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_copy" />
+            </LinearLayout>
+
+            <EditText
+                android:id="@+id/etCustomId"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="14dp"
+                android:background="@drawable/bg_pill_outline"
+                android:hint="New JsonDeviceID (empty = random)"
+                android:inputType="textNoSuggestions"
+                android:paddingHorizontal="16dp"
+                android:singleLine="true"
+                android:textColor="#F0F6FC"
+                android:textColorHint="#6E7681"
                 android:textSize="13sp" />
 
-            <com.google.android.material.button.MaterialButton
+            <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btnChangeId"
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:text="Change Device ID"
-                android:textAllCaps="false"
-                android:textStyle="bold"
-                app:cornerRadius="12dp" />
+                android:layout_height="50dp"
+                android:layout_marginTop="14dp"
+                android:background="@drawable/bg_pill_button"
+                android:text="CHANGE DEVICE ID"
+                android:textColor="#F0F6FC"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
-            <com.google.android.material.button.MaterialButton
+            <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btnRestoreBackup"
-                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="12dp"
-                android:text="Restore Latest Backup"
-                android:textAllCaps="false"
-                android:textColor="#E6EDF3"
-                app:cornerRadius="12dp"
-                app:strokeColor="#30363D" />
-
+                android:layout_height="46dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_pill_outline"
+                android:text="RESTORE LATEST BACKUP"
+                android:textColor="#9CA3AF"
+                android:textSize="12sp" />
         </LinearLayout>
-    </com.google.android.material.card.MaterialCardView>
-
-</LinearLayout>
+    </LinearLayout>
+</ScrollView>
